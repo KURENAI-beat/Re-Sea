@@ -9,13 +9,46 @@ import torch
 from torchvision.ops import nms
 from ultralytics import YOLO
 
-# 1. クラス定義と日本語マッピング
-# レジンアクセサリーの原料にできる資源プラスチック
+# 1. クラス定義・表示名マッピング
+# レジンアクセサリーの原料に活用できる資源プラスチック
 UPCYCLABLE_CLASSES = {
     "plastic_bottle", "plastic_etc", "bottle", "cup", "bowl", "frisbee"
 }
 
+# 資源プラ混入を防ぐ強制ゴミキーワード（ブイ・発泡スチロール・漁網・金属等）
+FORCE_TRASH_KEYWORDS = [
+    "buoy", "styrofoam", "net", "metal", "glass", "bag", "paper", "cardboard", "cigarette"
+]
 
+def is_upcyclable(raw_name: str) -> bool:
+    """資源プラスチック（レジン原料）として適格か判定（ブイや発泡スチロールは厳格に除外）"""
+    name = raw_name.lower().strip()
+    if any(keyword in name for keyword in FORCE_TRASH_KEYWORDS):
+        return False
+    return name in UPCYCLABLE_CLASSES
+
+# OpenCV描画用（英数字統一で文字化け防止）
+CLASS_NAME_EN = {
+    "plastic_bottle": "Bottle",
+    "plastic_buoy": "Buoy",
+    "plastic_etc": "Plastic_ETC",
+    "styrofoam_box": "Styrofoam_Box",
+    "styrofoam_piece": "Styrofoam_Piece",
+    "net": "Net",
+    "metal": "Metal",
+    "metal_can": "Metal_Can",
+    "glass": "Glass",
+    "paper_cardboard": "Cardboard",
+    "plastic_bag": "Plastic_Bag",
+    "cigarette_butt": "Cigarette_Butt",
+    "bottle": "Bottle",
+    "cup": "Cup",
+    "bowl": "Bowl",
+    "frisbee": "Frisbee",
+    "unknown": "Trash",
+}
+
+# Webマップ（HTML）用日本語表示マッピング
 CLASS_NAME_JA = {
     "plastic_bottle": "ペットボトル",
     "plastic_buoy": "プラスチックブイ・浮子",
@@ -29,6 +62,10 @@ CLASS_NAME_JA = {
     "paper_cardboard": "紙・ダンボール",
     "plastic_bag": "ビニール袋",
     "cigarette_butt": "吸い殻",
+    "bottle": "ボトル",
+    "cup": "カップ",
+    "bowl": "ボウル",
+    "frisbee": "フリスビー",
     "unknown": "その他ゴミ",
 }
 
@@ -63,6 +100,7 @@ def get_exif_data(image_path):
                 if gps_info.get("GPSLongitudeRef") == "W":
                     lon = -lon
 
+                # iPhone写真等で通常Exifに日時がない場合、GPSタイムスタンプから補完
                 if datetime_taken == "不明" and "GPSDateStamp" in gps_info:
                     date_str = str(gps_info["GPSDateStamp"]).replace(":", "/")
                     if "GPSTimeStamp" in gps_info:
@@ -139,7 +177,7 @@ def predict_with_slicing(model, img_cv2, slice_size=1280, overlap_ratio=0.2, con
     }
 
 
-# 3. 資源プラ(緑) vs 一般ゴミ(赤) の色分け画像保存
+# 3. 資源プラ(緑枠: RECYCLE) vs 一般ゴミ(赤枠: TRASH) の色分け描画（完全英語表記で文字化け解消）
 def draw_custom_boxes(img_cv2, det_result, save_path):
     if det_result is None or len(det_result["boxes"]) == 0:
         cv2.imwrite(save_path, img_cv2)
@@ -151,26 +189,27 @@ def draw_custom_boxes(img_cv2, det_result, save_path):
     for box, score, cls_id in zip(det_result["boxes"], det_result["scores"], det_result["classes"]):
         x1, y1, x2, y2 = [int(v) for v in box]
         raw_name = names.get(cls_id, str(cls_id)).lower()
-        is_upcyclable = raw_name in UPCYCLABLE_CLASSES
+        upcyclable = is_upcyclable(raw_name)
 
-        # 資源プラは鮮やかな緑、一般ゴミは赤
-        color = (118, 230, 0) if is_upcyclable else (0, 0, 255)
-        tag = "資源プラ" if is_upcyclable else "ゴミ"
-        label = f"[{tag}] {CLASS_NAME_JA.get(raw_name, raw_name)} {score:.2f}"
+        # 資源プラは鮮やかな緑 (BGR: 0, 230, 118)、一般ゴミは赤 (BGR: 0, 0, 255)
+        color = (118, 230, 0) if upcyclable else (0, 0, 255)
+        tag = "RECYCLE" if upcyclable else "TRASH"
+        en_name = CLASS_NAME_EN.get(raw_name, raw_name.capitalize())
+        label = f"[{tag}] {en_name} {score:.2f}"
 
         cv2.rectangle(img_out, (x1, y1), (x2, y2), color, 3)
         (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
         cv2.rectangle(img_out, (x1, max(0, y1 - 25)), (x1 + tw + 6, max(0, y1)), color, -1)
         cv2.putText(img_out, label, (x1 + 3, max(18, y1 - 6)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6,
-                    (255, 255, 255) if not is_upcyclable else (0, 0, 0), 2, cv2.LINE_AA)
+                    (0, 0, 0) if upcyclable else (255, 255, 255), 2, cv2.LINE_AA)
 
     cv2.imwrite(save_path, img_out)
 
 
 # 4. メイン処理
 def main():
-    # 新モデルがあれば優先使用
+    # 利用可能なモデルを優先度順に探索
     for candidate in ["second.pt", "first.pt", "yolo26n.pt", "yolov8n.pt"]:
         if os.path.exists(candidate):
             model_path = candidate
@@ -215,7 +254,7 @@ def main():
                 raw_name = det_result["names"].get(cls_id, str(cls_id)).lower()
                 ja_name = CLASS_NAME_JA.get(raw_name, raw_name)
                 class_counts[ja_name] = class_counts.get(ja_name, 0) + 1
-                if raw_name in UPCYCLABLE_CLASSES:
+                if is_upcyclable(raw_name):
                     upcyclable_count += 1
                 else:
                     other_count += 1
