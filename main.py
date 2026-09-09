@@ -1,3 +1,4 @@
+cat << 'EOF' > /Volumes/SSD/Re-Sea/main_seg.py
 import glob
 import os
 import cv2
@@ -9,25 +10,24 @@ import torch
 from torchvision.ops import nms
 from ultralytics import YOLO
 
+# -------------------------------------------------------------
 # 1. クラス定義・表示名マッピング
-# レジンアクセサリーの原料に活用できる資源プラスチック
+# -------------------------------------------------------------
 UPCYCLABLE_CLASSES = {
-    "plastic_bottle", "plastic_etc", "bottle", "cup", "bowl", "frisbee"
+    "plastic_bottle", "plastic_etc", "bottle", "cup", "bowl", "frisbee", "eel_trap"
 }
 
-# 資源プラ混入を防ぐ強制ゴミキーワード（ブイ・発泡スチロール・漁網・金属等）
 FORCE_TRASH_KEYWORDS = [
-    "buoy", "styrofoam", "net", "metal", "glass", "bag", "paper", "cardboard", "cigarette"
+    "buoy", "styrofoam", "net", "metal", "glass", "bag", "paper",
+    "cardboard", "carboard", "cigarette", "wood", "driftwood", "clothes", "shoe"
 ]
 
 def is_upcyclable(raw_name: str) -> bool:
-    """資源プラスチック（レジン原料）として適格か判定（ブイや発泡スチロールは厳格に除外）"""
     name = raw_name.lower().strip()
     if any(keyword in name for keyword in FORCE_TRASH_KEYWORDS):
         return False
     return name in UPCYCLABLE_CLASSES
 
-# OpenCV描画用（英数字統一で文字化け防止）
 CLASS_NAME_EN = {
     "plastic_bottle": "Bottle",
     "plastic_buoy": "Buoy",
@@ -35,12 +35,20 @@ CLASS_NAME_EN = {
     "styrofoam_box": "Styrofoam_Box",
     "styrofoam_piece": "Styrofoam_Piece",
     "net": "Net",
+    "trash_net": "Net",
     "metal": "Metal",
     "metal_can": "Metal_Can",
     "glass": "Glass",
     "paper_cardboard": "Cardboard",
+    "paper_carboard": "Cardboard",
     "plastic_bag": "Plastic_Bag",
+    "bag": "Bag",
     "cigarette_butt": "Cigarette_Butt",
+    "eel_trap": "Eel_Trap",
+    "driftwood": "Driftwood",
+    "wood": "Wood",
+    "clothes": "Clothes",
+    "shoe": "Shoe",
     "bottle": "Bottle",
     "cup": "Cup",
     "bowl": "Bowl",
@@ -48,7 +56,6 @@ CLASS_NAME_EN = {
     "unknown": "Trash",
 }
 
-# Webマップ（HTML）用日本語表示マッピング
 CLASS_NAME_JA = {
     "plastic_bottle": "ペットボトル",
     "plastic_buoy": "プラスチックブイ・浮子",
@@ -56,12 +63,20 @@ CLASS_NAME_JA = {
     "styrofoam_box": "発泡スチロール箱",
     "styrofoam_piece": "発泡スチロール破片",
     "net": "漁網・ロープ",
+    "trash_net": "漁網・ロープ",
     "metal": "空き缶・金属",
     "metal_can": "空き缶",
     "glass": "ビン・ガラス",
     "paper_cardboard": "紙・ダンボール",
+    "paper_carboard": "紙・ダンボール",
     "plastic_bag": "ビニール袋",
+    "bag": "ビニール袋",
     "cigarette_butt": "吸い殻",
+    "eel_trap": "うなぎの筒返し",
+    "driftwood": "流木・木片",
+    "wood": "流木・木材",
+    "clothes": "衣類・布",
+    "shoe": "靴・サンダル",
     "bottle": "ボトル",
     "cup": "カップ",
     "bowl": "ボウル",
@@ -91,21 +106,20 @@ def get_exif_data(image_path):
 
             if "GPSLatitude" in gps_info and "GPSLongitude" in gps_info:
                 lat_dms = gps_info["GPSLatitude"]
-                lat = float(lat_dms[0]) + float(lat_dms[1]) / 60.0 + float(lat_dms[2]) / 3600.0
+                lat = float(lat_dms[0]) + float(lat_dms) / 60.0 + float(lat_dms) / 3600.0
                 if gps_info.get("GPSLatitudeRef") == "S":
                     lat = -lat
 
                 lon_dms = gps_info["GPSLongitude"]
-                lon = float(lon_dms[0]) + float(lon_dms[1]) / 60.0 + float(lon_dms[2]) / 3600.0
+                lon = float(lon_dms[0]) + float(lon_dms) / 60.0 + float(lon_dms) / 3600.0
                 if gps_info.get("GPSLongitudeRef") == "W":
                     lon = -lon
 
-                # iPhone写真等で通常Exifに日時がない場合、GPSタイムスタンプから補完
                 if datetime_taken == "不明" and "GPSDateStamp" in gps_info:
                     date_str = str(gps_info["GPSDateStamp"]).replace(":", "/")
                     if "GPSTimeStamp" in gps_info:
                         t = gps_info["GPSTimeStamp"]
-                        datetime_taken = f"{date_str} {int(t[0]):02d}:{int(t[1]):02d}:{int(t[2]):02d}"
+                        datetime_taken = f"{date_str} {int(t[0]):02d}:{int(t):02d}:{int(t):02d}"
                     else:
                         datetime_taken = date_str
 
@@ -115,20 +129,120 @@ def get_exif_data(image_path):
     return None
 
 
-# 2. SAHI（スライシング・タイリング推論）
-def predict_with_slicing(model, img_cv2, slice_size=1280, overlap_ratio=0.2, conf=0.10, iou_thresh=0.60):
+# -------------------------------------------------------------
+# 2. 高精度 重複除去＆包含関係フィルタ（多重検出を強力に防止）
+# -------------------------------------------------------------
+def filter_overlapping_and_contained_boxes(boxes, scores, classes, polygons, iou_thresh=0.25, contain_thresh=0.40):
+    if len(boxes) == 0:
+        return [], [], [], []
+
+    boxes_t = torch.tensor(np.array(boxes), dtype=torch.float32)
+    scores_t = torch.tensor(np.array(scores), dtype=torch.float32)
+
+    keep_idx = nms(boxes_t, scores_t, iou_thresh).cpu().numpy()
+
+    sorted_boxes = [boxes[i] for i in keep_idx]
+    sorted_scores = [scores[i] for i in keep_idx]
+    sorted_classes = [classes[i] for i in keep_idx]
+    sorted_polygons = [polygons[i] for i in keep_idx]
+
+    final_indices = []
+    n = len(sorted_boxes)
+    suppressed = [False] * n
+
+    for i in range(n):
+        if suppressed[i]:
+            continue
+        final_indices.append(i)
+        box_a = sorted_boxes[i]
+        area_a = (box_a - box_a[0]) * (box_a - box_a)
+
+        for j in range(i + 1, n):
+            if suppressed[j]:
+                continue
+            box_b = sorted_boxes[j]
+            area_b = (box_b - box_b[0]) * (box_b - box_b)
+
+            inter_x1 = max(box_a[0], box_b[0])
+            inter_y1 = max(box_a, box_b)
+            inter_x2 = min(box_a, box_b)
+            inter_y2 = min(box_a, box_b)
+
+            inter_w = max(0, inter_x2 - inter_x1)
+            inter_h = max(0, inter_y2 - inter_y1)
+            inter_area = inter_w * inter_h
+
+            if inter_area > 0 and area_b > 0:
+                overlap_on_b = inter_area / area_b
+                overlap_on_a = inter_area / area_a if area_a > 0 else 0
+                if overlap_on_b >= contain_thresh or overlap_on_a >= contain_thresh:
+                    suppressed[j] = True
+
+    return (
+        [sorted_boxes[i] for i in final_indices],
+        [sorted_scores[i] for i in final_indices],
+        [sorted_classes[i] for i in final_indices],
+        [sorted_polygons[i] for i in final_indices]
+    )
+
+
+# -------------------------------------------------------------
+# 3. 多角形セグメンテーション対応 SAHIタイリング推論
+# -------------------------------------------------------------
+def predict_with_slicing_seg(model, img_cv2, slice_size=1280, overlap_ratio=0.2, conf=0.45, iou_thresh=0.25):
     h, w, _ = img_cv2.shape
-    if w <= slice_size and h <= slice_size:
-        results = model(img_cv2, imgsz=slice_size, conf=conf, iou=iou_thresh, verbose=False)
-        boxes = results[0].boxes
-        if boxes is None or len(boxes) == 0:
-            return None
-        return {
-            "boxes": boxes.xyxy.cpu().numpy(),
-            "scores": boxes.conf.cpu().numpy(),
-            "classes": boxes.cls.cpu().numpy().astype(int),
-            "names": model.names
-        }
+    img_total_area = h * w
+
+    all_boxes = []
+    all_scores = []
+    all_cls = []
+    all_polygons = []
+
+    def process_result(res, offset_x=0, offset_y=0, patch_w=1280, patch_h=1280):
+        if res.boxes is None or len(res.boxes) == 0:
+            return
+        patch_area = patch_w * patch_h
+
+        for idx, b in enumerate(res.boxes):
+            score = float(b.conf[0])
+            if score < conf:
+                continue
+
+            xyxy = b.xyxy[0].cpu().numpy()
+            bw = xyxy - xyxy[0]
+            bh = xyxy - xyxy
+            box_area = bw * bh
+
+            # 1. パッチ面積の30%以上を占める巨大マスク（壁・砂浜・空の誤検出）を破棄
+            if box_area > (patch_area * 0.30):
+                continue
+            if box_area > (img_total_area * 0.10):
+                continue
+
+            # 2. 極端に細長い線状のノイズ（松葉、小枝等）を除外
+            aspect_ratio = max(bw, bh) / max(1, min(bw, bh))
+            if aspect_ratio > 10.0 and box_area < 2500:
+                continue
+
+            x1 = xyxy[0] + offset_x
+            y1 = xyxy + offset_y
+            x2 = xyxy + offset_x
+            y2 = xyxy + offset_y
+
+            all_boxes.append([x1, y1, x2, y2])
+            all_scores.append(score)
+            all_cls.append(int(b.cls[0]))
+
+            if res.masks is not None and res.masks.xy is not None and idx < len(res.masks.xy):
+                poly = res.masks.xy[idx].copy()
+                if len(poly) >= 3:
+                    poly[:, 0] += offset_x
+                    poly += offset_y
+                    all_polygons.append(poly)
+                else:
+                    all_polygons.append(None)
+            else:
+                all_polygons.append(None)
 
     stride = int(slice_size * (1 - overlap_ratio))
     x_starts = list(range(0, max(1, w - slice_size + stride), stride))
@@ -138,87 +252,122 @@ def predict_with_slicing(model, img_cv2, slice_size=1280, overlap_ratio=0.2, con
     if y_starts[-1] + slice_size < h:
         y_starts.append(h - slice_size)
 
-    all_boxes, all_scores, all_cls = [], [], []
-
-    # 各パッチ（タイル）の推論
     for y in y_starts:
         for x in x_starts:
-            patch = img_cv2[y:y + slice_size, x:x + slice_size]
-            res = model(patch, imgsz=640, conf=conf, verbose=False)
-            boxes = res[0].boxes
-            if boxes is not None and len(boxes) > 0:
-                for b in boxes:
-                    xyxy = b.xyxy[0].cpu().numpy()
-                    all_boxes.append([xyxy[0] + x, xyxy[1] + y, xyxy[2] + x, xyxy[3] + y])
-                    all_scores.append(float(b.conf[0]))
-                    all_cls.append(int(b.cls[0]))
+            pw = min(slice_size, w - x)
+            ph = min(slice_size, h - y)
+            patch = img_cv2[y:y + ph, x:x + pw]
+            res = model(patch, imgsz=640, conf=conf, verbose=False)[0]
+            process_result(res, offset_x=x, offset_y=y, patch_w=pw, patch_h=ph)
 
-    # 全体画像推論（大きなゴミ用）も合算
-    res_full = model(img_cv2, imgsz=1280, conf=conf, iou=iou_thresh, verbose=False)
-    if res_full[0].boxes is not None and len(res_full[0].boxes) > 0:
-        for b in res_full[0].boxes:
-            all_boxes.append(b.xyxy[0].cpu().numpy())
-            all_scores.append(float(b.conf[0]))
-            all_cls.append(int(b.cls[0]))
+    res_full = model(img_cv2, imgsz=1280, conf=conf, iou=iou_thresh, verbose=False)[0]
+    process_result(res_full, offset_x=0, offset_y=0, patch_w=w, patch_h=h)
 
     if not all_boxes:
         return None
 
-    boxes_t = torch.tensor(np.array(all_boxes), dtype=torch.float32)
-    scores_t = torch.tensor(np.array(all_scores), dtype=torch.float32)
-    cls_t = torch.tensor(np.array(all_cls), dtype=torch.int64)
+    boxes_filtered, scores_filtered, classes_filtered, polygons_filtered = filter_overlapping_and_contained_boxes(
+        all_boxes, all_scores, all_cls, all_polygons, iou_thresh=iou_thresh, contain_thresh=0.40
+    )
 
-    keep_idx = nms(boxes_t, scores_t, iou_thresh)
     return {
-        "boxes": boxes_t[keep_idx].numpy(),
-        "scores": scores_t[keep_idx].numpy(),
-        "classes": cls_t[keep_idx].numpy(),
+        "boxes": boxes_filtered,
+        "scores": scores_filtered,
+        "classes": classes_filtered,
+        "polygons": polygons_filtered,
         "names": model.names
     }
 
 
-# 3. 資源プラ(緑枠: RECYCLE) vs 一般ゴミ(赤枠: TRASH) の色分け描画（完全英語表記で文字化け解消）
-def draw_custom_boxes(img_cv2, det_result, save_path):
+# -------------------------------------------------------------
+# 4. 多角形（ポリゴンセグメンテーション）描画関数
+# -------------------------------------------------------------
+def draw_segmentation_results(img_cv2, det_result, save_path, alpha=0.45):
     if det_result is None or len(det_result["boxes"]) == 0:
         cv2.imwrite(save_path, img_cv2)
         return
 
+    h, w, _ = img_cv2.shape
     img_out = img_cv2.copy()
+    overlay = img_cv2.copy()
+
+    boxes = det_result["boxes"]
+    scores = det_result["scores"]
+    classes = det_result["classes"]
+    polygons = det_result["polygons"]
     names = det_result["names"]
 
-    for box, score, cls_id in zip(det_result["boxes"], det_result["scores"], det_result["classes"]):
-        x1, y1, x2, y2 = [int(v) for v in box]
+    has_any_polygon = False
+
+    for i in range(len(boxes)):
+        box = boxes[i]
+        score = scores[i]
+        cls_id = classes[i]
         raw_name = names.get(cls_id, str(cls_id)).lower()
         upcyclable = is_upcyclable(raw_name)
 
-        # 資源プラは鮮やかな緑 (BGR: 0, 230, 118)、一般ゴミは赤 (BGR: 0, 0, 255)
         color = (118, 230, 0) if upcyclable else (0, 0, 255)
         tag = "RECYCLE" if upcyclable else "TRASH"
         en_name = CLASS_NAME_EN.get(raw_name, raw_name.capitalize())
         label = f"[{tag}] {en_name} {score:.2f}"
 
-        cv2.rectangle(img_out, (x1, y1), (x2, y2), color, 3)
-        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
-        cv2.rectangle(img_out, (x1, max(0, y1 - 25)), (x1 + tw + 6, max(0, y1)), color, -1)
-        cv2.putText(img_out, label, (x1 + 3, max(18, y1 - 6)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6,
-                    (0, 0, 0) if upcyclable else (255, 255, 255), 2, cv2.LINE_AA)
+        polygon_drawn = False
+        if i < len(polygons) and polygons[i] is not None:
+            polygon = polygons[i]
+            if len(polygon) >= 3:
+                poly_clipped = polygon.copy()
+                poly_clipped[:, 0] = np.clip(poly_clipped[:, 0], 0, w - 1)
+                poly_clipped = np.clip(poly_clipped, 0, h - 1)
+                pts = np.int32([poly_clipped])
+
+                cv2.fillPoly(overlay, pts, color)
+                cv2.polylines(img_out, pts, isClosed=True, color=color, thickness=2)
+                polygon_drawn = True
+                has_any_polygon = True
+
+        x1, y1, x2, y2 = [int(v) for v in box]
+        if not polygon_drawn:
+            cv2.rectangle(img_out, (x1, y1), (x2, y2), color, 2)
+
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+        label_y = max(th + 5, y1 - 6)
+        cv2.rectangle(img_out, (x1, label_y - th - 5), (x1 + tw + 6, label_y + 3), color, -1)
+        text_color = (0, 0, 0) if upcyclable else (255, 255, 255)
+        cv2.putText(img_out, label, (x1 + 3, label_y - 2),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, text_color, 2, cv2.LINE_AA)
+
+    if has_any_polygon:
+        cv2.addWeighted(overlay, alpha, img_out, 1 - alpha, 0, img_out)
 
     cv2.imwrite(save_path, img_out)
 
 
-# 4. メイン処理
+# -------------------------------------------------------------
+# 5. メイン処理
+# -------------------------------------------------------------
 def main():
-    # 利用可能なモデルを優先度順に探索
-    for candidate in ["second.pt", "first.pt", "yolo26n.pt", "yolov8n.pt"]:
+    candidate_models = [
+        "v3_local_trash_seg.pt",
+        "third_seg.pt",
+        "best_seg.pt",
+        "custom_seg.pt",
+        "yolo26n-seg.pt",
+        "yolov8n-seg.pt",
+    ]
+    model_path = None
+    for candidate in candidate_models:
         if os.path.exists(candidate):
             model_path = candidate
             break
-    print(f"使用モデル: {model_path}")
+
+    if not model_path:
+        model_path = "yolov8n-seg.pt"
+
+    print(f"使用モデル（多角形SAHI推論・高精度重複除去版）: {model_path}")
     model = YOLO(model_path)
 
     image_folder = "images"
-    output_folder = "output_detected"
+    output_folder = "output_detected_seg"
     os.makedirs(output_folder, exist_ok=True)
 
     image_files = []
@@ -228,7 +377,7 @@ def main():
     data_points = []
     heat_data = []
 
-    print(f"{len(image_files)} 枚の画像を解析中（SAHIタイリング推論）...")
+    print(f"{len(image_files)} 枚の画像を解析中（多角形SAHIタイリング推論・高精度重複除去適用）...")
 
     for img_path in image_files:
         meta = get_exif_data(img_path)
@@ -240,10 +389,10 @@ def main():
         if img_cv2 is None:
             continue
 
-        det_result = predict_with_slicing(model, img_cv2, slice_size=1280, overlap_ratio=0.2, conf=0.10, iou_thresh=0.60)
-        
+        det_result = predict_with_slicing_seg(model, img_cv2, slice_size=1280, overlap_ratio=0.2, conf=0.45, iou_thresh=0.25)
+
         save_path = os.path.join(output_folder, os.path.basename(img_path))
-        draw_custom_boxes(img_cv2, det_result, save_path)
+        draw_segmentation_results(img_cv2, det_result, save_path)
 
         upcyclable_count = 0
         other_count = 0
@@ -260,7 +409,6 @@ def main():
                     other_count += 1
 
         total_trash = upcyclable_count + other_count
-        # 資源原料（約10g/個）および作成可能アクセ数（原料5g/個換算）
         estimated_grams = upcyclable_count * 10
         estimated_accessories = max(1, round(estimated_grams / 5)) if upcyclable_count > 0 else 0
 
@@ -293,7 +441,7 @@ def main():
         breakdown_items = "".join([f"・{k}: <b>{v}</b> 個<br>" for k, v in p["breakdown"].items()])
         popup_html = f"""
         <div style="font-family: sans-serif; min-width: 220px;">
-            <h4 style="margin: 0 0 5px 0; color: #1e88e5;">📍 漂着ゴミ調査ポイント</h4>
+            <h4 style="margin: 0 0 5px 0; color: #1e88e5;">📍 漂着ゴミ調査ポイント（多角形SAHI解析）</h4>
             <div style="font-size: 11px; color: #666; margin-bottom: 8px;">撮影日時: {p['datetime']}</div>
             <div style="background: #e8f5e9; padding: 6px; border-radius: 4px; margin-bottom: 6px;">
                 <b style="color: #2e7d32;">♻️ 資源プラ: {p['upcyclable']} 個</b><br>
@@ -311,7 +459,6 @@ def main():
             </details>
         </div>
         """
-        # 資源が10個以上あれば緑、ゴミ全体が多いなら赤、通常は青
         marker_color = "green" if p["upcyclable"] >= 10 else ("red" if p["total"] >= 15 else "blue")
         folium.Marker(
             location=[p["lat"], p["lon"]],
@@ -319,9 +466,11 @@ def main():
             icon=folium.Icon(color=marker_color, icon="trash")
         ).add_to(m)
 
-    m.save("beach_plastic_map.html")
-    print("マップ出力完了: beach_plastic_map.html")
+    map_path = "beach_plastic_map_seg.html"
+    m.save(map_path)
+    print(f"マップ出力完了: {map_path}")
 
 
 if __name__ == "__main__":
     main()
+EOF
